@@ -1,0 +1,32 @@
+hostname;
+function Enable-WinGet {
+    $Global:WingetExe = Get-ChildItem `
+        "C:\Program Files\WindowsApps\Microsoft.DesktopAppInstaller_*_x64__8wekyb3d8bbwe\winget.exe" `
+        -ErrorAction SilentlyContinue |
+        Sort-Object LastWriteTime -Descending |
+        Select-Object -First 1 -ExpandProperty FullName
+
+    if (-not $Global:WingetExe) {
+        Write-Error "Winget executable not found."
+        return
+    }
+
+    Set-Alias winget $Global:WingetExe -Scope Global
+
+    Write-Host ""
+    Write-Host "Winget enabled for this PowerShell session." -ForegroundColor Green
+    Write-Host "Executable: $Global:WingetExe"
+    Write-Host ""
+    Write-Host "Examples:"
+    Write-Host "  winget list"
+    Write-Host "  winget search notepad++"
+    Write-Host "  winget install Google.Chrome"
+    Write-Host ""
+}
+
+Enable-WinGet
+
+winget upgrade --all `
+  --accept-package-agreements `
+  --accept-source-agreements `
+  --silent
