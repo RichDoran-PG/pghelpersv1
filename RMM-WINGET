@@ -17,11 +17,6 @@ function Enable-WinGet {
     Write-Host "Winget enabled for this PowerShell session." -ForegroundColor Green
     Write-Host "Executable: $Global:WingetExe"
     Write-Host ""
-    Write-Host "Examples:"
-    Write-Host "  winget list"
-    Write-Host "  winget search notepad++"
-    Write-Host "  winget install Google.Chrome"
-    Write-Host ""
 }
 
 Enable-WinGet
