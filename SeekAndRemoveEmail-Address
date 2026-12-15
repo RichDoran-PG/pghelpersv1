@@ -8,7 +8,7 @@ $ProgressPreference = "Continue"
 # Configuration
 $Admins = @(
     "itadmin@contoso.com",
-    "secadmin@contoso.com",
+    "pgadmin@metropolitanshuttle.com",
     "pgadmin@ijis.org",
     "pgadmin@leoconstruction.us"
 )
