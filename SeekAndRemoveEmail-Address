@@ -1,0 +1,365 @@
+#Requires -Version 7.4
+
+$ErrorActionPreference = "Stop"
+$WarningPreference = "SilentlyContinue"
+$InformationPreference = "SilentlyContinue"
+$ProgressPreference = "Continue"
+
+# Configuration
+$Admins = @(
+    "itadmin@contoso.com",
+    "secadmin@contoso.com",
+    "pgadmin@ijis.org",
+    "pgadmin@leoconstruction.us"
+)
+
+$Timeout = 300
+$Interval = 5
+$PurviewConnected = $false
+$ExchangeConnected = $false
+
+# Monitor compliance operations
+function Wait-ComplianceOperation {
+    param(
+        [Parameter(Mandatory)]
+        [string]$Identity,
+
+        [Parameter(Mandatory)]
+        [ValidateSet("Search", "Purge")]
+        [string]$Operation,
+
+        [int]$TimeoutSeconds = 300,
+        [int]$IntervalSeconds = 5
+    )
+
+    $Timer = [Diagnostics.Stopwatch]::StartNew()
+
+    try {
+        while ($true) {
+
+            $Result = if ($Operation -eq "Search") {
+                Get-ComplianceSearch -Identity $Identity -ErrorAction Stop
+            }
+            else {
+                Get-ComplianceSearchAction -Identity $Identity -ErrorAction Stop
+            }
+
+            $Status = [string]$Result.Status
+
+            if ($Status -eq "Completed") {
+                return $Result
+            }
+
+            if ($Status -in @("Failed", "Stopped", "PartiallySucceeded")) {
+                throw "$Operation failed: $Status"
+            }
+
+            $Elapsed = [int][math]::Floor($Timer.Elapsed.TotalSeconds)
+
+            if ($Elapsed -ge $TimeoutSeconds) {
+                throw "$Operation timed out after $TimeoutSeconds seconds. Status: $Status"
+            }
+
+            $Remaining = [math]::Max(0, $TimeoutSeconds - $Elapsed)
+
+            $Percent = [int][math]::Min(
+                99,
+                [math]::Floor((100 * $Elapsed) / $TimeoutSeconds)
+            )
+
+            Write-Progress `
+                -Id 1 `
+                -Activity "$Operation in progress" `
+                -Status "$Status | Timeout in $Remaining seconds" `
+                -PercentComplete $Percent `
+                -SecondsRemaining $Remaining
+
+            Start-Sleep -Seconds ([math]::Min($IntervalSeconds, $Remaining))
+        }
+    }
+    finally {
+        $Timer.Stop()
+        Write-Progress -Id 1 -Activity "$Operation in progress" -Completed
+    }
+}
+
+try {
+
+    Clear-Host
+
+    Write-Host "`nM365 Phishing Message Removal" -ForegroundColor Cyan
+    Write-Host "-----------------------------"
+
+    # Validate module
+    $Module = Get-Module ExchangeOnlineManagement -ListAvailable |
+        Where-Object {
+            $_.Version -ge [version]"3.9.0"
+        } |
+        Sort-Object Version -Descending |
+        Select-Object -First 1
+
+    if (-not $Module) {
+        throw "ExchangeOnlineManagement 3.9.0 or later is required."
+    }
+
+    Import-Module $Module.Path -ErrorAction Stop
+
+    # Administrator selection
+    Write-Host "`nSelect Administrator:" -ForegroundColor Cyan
+
+    for ($i = 0; $i -lt $Admins.Count; $i++) {
+        Write-Host "$($i + 1). $($Admins[$i])"
+    }
+
+    do {
+        $Selection = Read-Host "`nEnter administrator number"
+        $Number = 0
+
+        $Valid = [int]::TryParse($Selection, [ref]$Number)
+
+        if (-not $Valid -or $Number -lt 1 -or $Number -gt $Admins.Count) {
+            Write-Host "Invalid selection." -ForegroundColor Yellow
+            $Valid = $false
+        }
+
+    } until ($Valid)
+
+    $Admin = $Admins[$Number - 1]
+
+    Write-Host "`nSelected: $Admin" -ForegroundColor Green
+
+    # Sender email input
+    do {
+        $Email = (Read-Host "`nEnter suspicious sender email address").Trim()
+        $ValidEmail = $false
+
+        try {
+            $Parsed = [System.Net.Mail.MailAddress]::new($Email)
+
+            $ValidEmail = (
+                $Parsed.Address -eq $Email -and
+                $Email -match '^[^@\s<>]+@[^@\s<>]+\.[^@\s<>]+$'
+            )
+        }
+        catch {
+            $ValidEmail = $false
+        }
+
+        if (-not $ValidEmail) {
+            Write-Host "Invalid email address." -ForegroundColor Yellow
+        }
+
+    } until ($ValidEmail)
+
+    # Last 30 UTC calendar days
+    $Today = (Get-Date).ToUniversalTime().Date
+
+    $StartDate = $Today.AddDays(-29).ToString("yyyy-MM-dd")
+    $EndDate = $Today.AddDays(1).ToString("yyyy-MM-dd")
+
+    $Timestamp = Get-Date -Format "yyyyMMdd_HHmmss"
+    $Name = "Remove_Phishing_$Timestamp"
+
+    $Query = '(From:"{0}") AND (Received>={1} AND Received<{2})' -f `
+        $Email, $StartDate, $EndDate
+
+    # Display configuration
+    Write-Host "`nSearch Configuration" -ForegroundColor Cyan
+    Write-Host "-----------------------------"
+    Write-Host "Administrator : $Admin"
+    Write-Host "Sender        : $Email"
+    Write-Host "Date Range    : $StartDate through $($Today.ToString('yyyy-MM-dd')) (UTC)"
+    Write-Host "Scope         : All Exchange Online mailboxes"
+    Write-Host "-----------------------------"
+
+    Read-Host "`nPress ENTER to connect and begin search" | Out-Null
+
+    # Connect
+    Write-Host "`nConnecting..." -ForegroundColor Cyan
+
+    Connect-IPPSSession `
+        -UserPrincipalName $Admin `
+        -EnableSearchOnlySession `
+        -ErrorAction Stop `
+        -WarningAction SilentlyContinue | Out-Null
+
+    $PurviewConnected = $true
+
+    Connect-ExchangeOnline `
+        -UserPrincipalName $Admin `
+        -ShowBanner:$false `
+        -ErrorAction Stop `
+        -WarningAction SilentlyContinue | Out-Null
+
+    $ExchangeConnected = $true
+
+    Write-Host "Connected successfully." -ForegroundColor Green
+
+    # Validate commands
+    foreach ($CommandName in @(
+        "New-ComplianceSearch",
+        "Start-ComplianceSearch",
+        "Get-ComplianceSearch",
+        "New-ComplianceSearchAction",
+        "Get-ComplianceSearchAction"
+    )) {
+        if (-not (Get-Command $CommandName -ErrorAction SilentlyContinue)) {
+            throw "Required command unavailable: $CommandName"
+        }
+    }
+
+    # Search
+    Write-Host "`nSearching mailboxes..." -ForegroundColor Cyan
+
+    $Search = New-ComplianceSearch `
+        -Name $Name `
+        -ExchangeLocation All `
+        -ContentMatchQuery $Query `
+        -ErrorAction Stop
+
+    Start-ComplianceSearch `
+        -Identity $Search.Identity `
+        -ErrorAction Stop | Out-Null
+
+    $Results = Wait-ComplianceOperation `
+        -Identity $Name `
+        -Operation Search `
+        -TimeoutSeconds $Timeout `
+        -IntervalSeconds $Interval
+
+    $Count = 0L
+
+    if (-not [long]::TryParse([string]$Results.Items, [ref]$Count)) {
+        throw "Unable to determine search result count."
+    }
+
+    Write-Host "`nSearch Complete" -ForegroundColor Green
+    Write-Host "Matching Messages: $Count"
+
+    if ($Count -le 0) {
+        Write-Host "No messages to remove." -ForegroundColor Yellow
+        return
+    }
+
+    # Purge confirmation
+    Write-Host "`nWARNING: SoftDelete affects matching messages across the tenant." `
+        -ForegroundColor Yellow
+
+    $Confirmation = (Read-Host "Type YES to purge matching messages").Trim()
+
+    if ($Confirmation -ine "YES") {
+        Write-Host "Purge cancelled." -ForegroundColor Yellow
+        return
+    }
+
+    # Validate purge capability
+    $PurgeCommand = Get-Command New-ComplianceSearchAction -ErrorAction Stop
+
+    if (
+        -not $PurgeCommand.Parameters.ContainsKey("Purge") -or
+        -not $PurgeCommand.Parameters.ContainsKey("PurgeType")
+    ) {
+        throw "Purge parameters unavailable. Check Purview permissions."
+    }
+
+    # Purge
+    Write-Host "`nPurging messages..." -ForegroundColor Cyan
+
+    $Action = New-ComplianceSearchAction `
+        -SearchName $Name `
+        -Purge `
+        -PurgeType SoftDelete `
+        -Confirm:$false `
+        -ErrorAction Stop `
+        -WarningAction SilentlyContinue
+
+    $PurgeName = [string]$Action.Name
+
+    if ([string]::IsNullOrWhiteSpace($PurgeName)) {
+        $PurgeName = "${Name}_Purge"
+    }
+
+    $PurgeResult = Wait-ComplianceOperation `
+        -Identity $PurgeName `
+        -Operation Purge `
+        -TimeoutSeconds $Timeout `
+        -IntervalSeconds $Interval
+
+    Write-Host "`nPurge Complete" -ForegroundColor Green
+    Write-Host "Status: $($PurgeResult.Status)"
+    Write-Host "Action: $PurgeName"
+    Write-Host "Verify affected item counts in Purview." -ForegroundColor Yellow
+
+}
+catch {
+
+    Write-Host "`nERROR: $($_.Exception.Message)" -ForegroundColor Red
+
+    if ($_.InvocationInfo.ScriptLineNumber) {
+        Write-Host "Line: $($_.InvocationInfo.ScriptLineNumber)" `
+            -ForegroundColor Yellow
+    }
+
+}
+finally {
+
+    Write-Host "`nClosing Microsoft 365 sessions..." -ForegroundColor Cyan
+
+    # Exchange Online
+    try {
+        if ($ExchangeConnected) {
+            Disconnect-ExchangeOnline `
+                -Confirm:$false `
+                -ErrorAction Stop `
+                -WarningAction SilentlyContinue `
+                1>$null 3>$null 4>$null 5>$null 6>$null
+        }
+    }
+    catch {
+        Write-Host "Exchange disconnect failed: $($_.Exception.Message)" `
+            -ForegroundColor Yellow
+    }
+
+    # Microsoft Purview
+    try {
+        if ($PurviewConnected) {
+
+            $DisconnectCommand = Get-Command Disconnect-IPPSSession `
+                -ErrorAction SilentlyContinue
+
+            if ($DisconnectCommand) {
+                Disconnect-IPPSSession `
+                    -Confirm:$false `
+                    -ErrorAction Stop `
+                    -WarningAction SilentlyContinue `
+                    1>$null 3>$null 4>$null 5>$null 6>$null
+            }
+        }
+    }
+    catch {
+        Write-Host "Purview disconnect failed: $($_.Exception.Message)" `
+            -ForegroundColor Yellow
+    }
+
+    # Microsoft Graph
+    try {
+        if (Get-Command Get-MgContext -ErrorAction SilentlyContinue) {
+
+            $GraphContext = Get-MgContext -ErrorAction SilentlyContinue
+
+            if ($GraphContext) {
+                Disconnect-MgGraph `
+                    -ErrorAction Stop `
+                    1>$null 3>$null 4>$null 5>$null 6>$null
+            }
+        }
+    }
+    catch {
+        Write-Host "Graph disconnect failed: $($_.Exception.Message)" `
+            -ForegroundColor Yellow
+    }
+
+    Write-Host "Session cleanup complete." -ForegroundColor Green
+
+    Read-Host "`nPress ENTER to exit" | Out-Null
+}
